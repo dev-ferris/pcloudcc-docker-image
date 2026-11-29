@@ -15,6 +15,25 @@ FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5
 # Keep it on one line: the workflow rewrites it.
 ARG PCLOUDCC_REF=93a99cd6add26ffc403113d1a8f7fca34274fa02
 
+# Make pcloudcc skip pCloud's digest login and use the plain `login` method.
+#
+# As of November 2026 pCloud no longer evaluates digest authentication: a
+# `userinfo` call carrying a freshly issued `digest` plus a correctly computed
+# `passworddigest` is answered exactly like a call carrying no credentials at
+# all (error 1000, "Log in required"), while `login` with username/password at
+# the same endpoint still verifies them (2000 for bad ones). pcloudcc tries the
+# digest path first (`digest = 1` in pdiff.c) and maps the refusal to
+# PSTATUS_AUTH_BADLOGIN, because the `result == 2000` branch is evaluated
+# before the `result == 2237` branch that would have set `digest = 0` and
+# retried with `login`. Correct credentials are therefore reported as
+# BAD_LOGIN_DATA and the working method is never attempted.
+#
+# Default 0: this image builds upstream's code unchanged. Set to 1 to log in
+# with the plain method until upstream adds that fallback. Note the trade-off:
+# the password itself is then sent (inside TLS, as the web login does) instead
+# of a hash of it. See README.md "pCloud rejects correct credentials".
+ARG PCLOUDCC_PLAIN_LOGIN=0
+
 # Dependencies per upstream doc/BUILD.md, plus:
 #   pkgconf       - the Makefile locates fuse3 and mbedtls with pkg-config
 #   linux-headers - kernel headers; part of the toolchain on Debian
@@ -68,6 +87,12 @@ RUN git init -q \
         https://github.com/lneely/pcloudcc-lneely.git "${PCLOUDCC_REF}" \
     && git checkout -q FETCH_HEAD \
     && git rev-parse HEAD > /build/pcloudcc.commit \
+    && if [ "${PCLOUDCC_PLAIN_LOGIN}" = "1" ]; then \
+         [ "$(grep -c '^  digest = 1;$' pclsync/pdiff.c)" = "1" ] \
+         && sed -i 's/^  digest = 1;$/  digest = 0;/' pclsync/pdiff.c \
+         && grep -q '^  digest = 0;$' pclsync/pdiff.c \
+         && echo "PCLOUDCC_PLAIN_LOGIN=1: digest login disabled, using plain login"; \
+       fi \
     && CFLAGS="-I/build/compat" make -j"$(nproc)" FORCE_FUSE=3 \
     && strip pcloudcc \
     && mv pcloudcc /build/pcloudcc \

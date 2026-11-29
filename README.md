@@ -610,6 +610,81 @@ CI fails if they differ.
 
 ## Troubleshooting
 
+### pCloud rejects correct credentials (`BAD_LOGIN_DATA`, API error 2000)
+
+**Symptom:** the web login at [my.pcloud.com](https://my.pcloud.com) works, but
+the container reports `BAD_LOGIN_DATA` on every attempt — with any account, and
+also when the password is typed in by hand rather than read from `.env` or a
+secret file.
+
+**Cause:** as of late November 2026 pCloud no longer evaluates *digest*
+authentication, which is the method pcloudcc tries first.
+
+The scheme works by fetching a short-lived digest from `getdigest` and sending
+`userinfo` with `username`, that `digest` and a `passworddigest`
+(`sha1(password + sha1_hex(lower(username)) + digest)`), so the password itself
+never crosses the wire. Probing the API shows that pCloud now ignores those
+parameters entirely — for one and the same unknown account:
+
+| Sent to `userinfo` | Answer |
+|---|---|
+| valid digest + correctly computed `passworddigest` | `1000 Log in required` |
+| garbage as the digest | `1000 Log in required` |
+| no credentials at all | `1000 Log in required` |
+| `username` + `password` | `2000 Log in failed` |
+
+A valid digest is answered exactly like sending nothing, and garbage is
+indistinguishable from a correct digest. Were the digest still being verified,
+it would have to produce `2000` ("checked, failed") like the plain-password
+control does at the same endpoint.
+
+pcloudcc is then trapped by the order of its own error handling
+(`pclsync/pdiff.c`): `digest = 1` before the login loop makes the digest call
+the first attempt, and the `result == 2000` branch is evaluated *before* the
+`result == 2237` branch that exists precisely to set `digest = 0` and retry
+with the plain `login` method. So the refusal is reported as "bad login data"
+and the method that still works is never tried.
+
+**Workaround:** build with `PCLOUDCC_PLAIN_LOGIN=1` to skip the digest path.
+It is off by default, so the published images build upstream's code unchanged.
+
+```yaml
+services:
+  pcloud:
+    build:
+      context: .
+      args:
+        PCLOUDCC_PLAIN_LOGIN: "1"
+```
+
+Or, building by hand:
+
+```bash
+docker build --build-arg PCLOUDCC_PLAIN_LOGIN=1 -t pcloudcc-plain-login .
+```
+
+The trade-off: the password is then sent to pCloud inside the `login` call —
+over TLS, exactly as the web login does it — instead of a hash of it. 2FA is
+unaffected: `login` answers with error 2297, pcloudcc reports `TFA_REQUIRED`
+and the code from `PCLOUD_TOTP_SECRET` is supplied as before.
+
+The build fails loudly if the line it patches is not found exactly once, so a
+future upstream change cannot silently produce an unpatched image.
+
+The real fix belongs upstream, and is not "drop digest" but: fall back to
+`login` once when a *digest* attempt is refused, instead of treating it as bad
+credentials. That stays correct if pCloud ever re-enables digest auth.
+
+### `handshake failed, return code was -26880` in debug.log
+
+Harmless, and not a certificate problem. `-26880` is `-0x6900`, which is
+mbedTLS's `MBEDTLS_ERR_SSL_WANT_READ`: "the handshake needs more data from the
+socket", the normal case for non-blocking I/O. Upstream's
+`pssl_connect_finish` logs it at `ERROR` level before checking whether the
+return value is merely `WANT_READ`/`WANT_WRITE`, so a perfectly healthy
+connection prints several of these lines. If the handshake had really failed,
+no `got digest` line would follow it.
+
 ### Reading pcloudcc's login states
 
 pcloudcc prints a line like `status is BAD_LOGIN_DATA` on every state change,

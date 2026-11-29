@@ -438,8 +438,13 @@ explain_login_failure() {
 # trips (API error 4000) on top of the original problem. Idling keeps the
 # diagnosis in `docker logs`, and the healthcheck reports unhealthy either way.
 abort_login() {
-  stop_login_capture
+  # pcloudcc first, capture second: it keeps retrying with an empty password
+  # twice per second until it is stopped, and stop_login_capture waits two
+  # seconds for `tail -f` to drain. Draining first would send another handful
+  # of rejected logins - the very thing this function exists to prevent. The
+  # drain still gets its full window, on a file that is complete by then.
   stop_pcloudcc
+  stop_login_capture
   echo "Not retrying, so the rejected credentials are not sent in a restart loop." >&2
   echo "Fix the cause above, then restart the container." >&2
   exec sleep infinity
