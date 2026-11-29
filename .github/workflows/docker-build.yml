@@ -17,7 +17,7 @@ on:
       pcloudcc_ref:
         # Empty builds the commit pinned in the Dockerfile. Anything else is an
         # `edge` build: published only as `edge`/`edge-<ref>`, never `latest`.
-        description: 'lneely/pcloudcc-lneely ref to build (branch, tag or SHA); empty = pinned commit'
+        description: 'LEAVE EMPTY unless you want a different upstream commit. Branch, tag or 40-char SHA of lneely/pcloudcc-lneely; empty builds the commit pinned in the Dockerfile'
         required: false
         default: ''
         type: string
@@ -25,7 +25,7 @@ on:
         # Carries a source patch, so it gets a tag namespace of its own and
         # never `latest`: nobody must end up with a patched image by pulling
         # the usual tag. See PCLOUDCC_PLAIN_LOGIN in the Dockerfile.
-        description: 'Disable the retired pCloud digest login (PCLOUDCC_PLAIN_LOGIN=1); published only as plain-login, never latest'
+        description: 'Tick this to disable the retired pCloud digest login. Publishes the plain-login tag, never latest. Nothing goes in the field above for this'
         required: false
         default: false
         type: boolean
@@ -80,6 +80,25 @@ jobs:
         run: |
           if ! printf '%s' "${REF}" | grep -Eq '^[A-Za-z0-9._/-]{1,100}$'; then
             echo "ERROR: pcloudcc_ref '${REF}' contains invalid characters" >&2
+            exit 1
+          fi
+          # A ref that does not exist upstream otherwise fails a minute later
+          # inside the build, as `fatal: couldn't find remote ref`, which reads
+          # like a build problem rather than a typo in the form. `plain-login`
+          # in particular is the tag this workflow *produces*: someone meaning
+          # to tick the checkbox types it here, and that is what happened the
+          # first time this input existed.
+          #
+          # ls-remote lists branches and tags but not a bare commit, so a
+          # 40-char SHA is accepted without the lookup.
+          if ! printf '%s' "${REF}" | grep -Eq '^[0-9a-f]{40}$' \
+             && ! git ls-remote --exit-code \
+                  https://github.com/lneely/pcloudcc-lneely.git "${REF}" >/dev/null 2>&1; then
+            echo "ERROR: '${REF}' is not a branch, tag or commit of lneely/pcloudcc-lneely." >&2
+            echo "       Leave pcloudcc_ref EMPTY to build the commit pinned in the Dockerfile." >&2
+            echo "       To disable pCloud's retired digest login, tick the 'plain_login'" >&2
+            echo "       checkbox instead: 'plain-login' is the image tag this workflow" >&2
+            echo "       produces, not an upstream ref." >&2
             exit 1
           fi
 
