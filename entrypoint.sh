@@ -251,11 +251,19 @@ load_secrets() {
 # to tell is to find "got digest" in pcloudcc's debug.log - which cost two
 # rounds of debugging once already, because a build argument that never
 # reached the build looks exactly like a workaround that does not help.
+#
+# A missing marker means an image built before the marker existed, i.e. before
+# the default flipped: those are digest builds.
 log_login_method() {
   if [ "$(cat "${PCLOUD_LOGIN_METHOD_FILE}" 2>/dev/null)" = "plain" ]; then
-    echo "Login method: plain (built with PCLOUDCC_PLAIN_LOGIN=1; pCloud's digest login is skipped)"
+    echo "Login method: plain (the default; pCloud no longer accepts digest authentication)"
   else
-    echo "Login method: digest (upstream default)"
+    echo "WARNING: this image was built with PCLOUDCC_PLAIN_LOGIN=0, so pcloudcc tries" >&2
+    echo "         pCloud's digest login first - and pCloud has retired it. Correct" >&2
+    echo "         credentials are reported as BAD_LOGIN_DATA, which is not what it" >&2
+    echo "         looks like. Rebuild with the default (PCLOUDCC_PLAIN_LOGIN=1) or" >&2
+    echo "         pull a current image. See Troubleshooting in README.md." >&2
+    echo "Login method: digest (upstream default, refused by pCloud)"
   fi
 }
 

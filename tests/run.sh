@@ -317,21 +317,23 @@ touch "${DB}"
 printf 'plain\n' > "${WORK}/login-method"
 run_entrypoint
 check_log "login method: plain is named" "Login method: plain"
-check_not "login method: plain does not claim the default" log_has "upstream default"
+check_not "login method: plain does not warn" log_has "WARNING: this image was built"
 
 reset_state
 touch "${DB}"
 printf 'digest\n' > "${WORK}/login-method"
 run_entrypoint
-check_log "login method: digest is named" "Login method: digest (upstream default)"
+check_log "login method: digest is named" "Login method: digest (upstream default, refused by pCloud)"
+check_log "login method: digest warns that pCloud refuses it" \
+  "pCloud's digest login first - and pCloud has retired it"
 
 # An image built before the marker existed must not look like a patched one.
 reset_state
 touch "${DB}"
 rm -f "${WORK}/login-method"
 run_entrypoint
-check_log "login method: missing marker reads as the default" \
-  "Login method: digest (upstream default)"
+check_log "login method: missing marker reads as digest, with the warning" \
+  "Login method: digest (upstream default, refused by pCloud)"
 
 # A rejected login must be named and must not be retried: data.db exists by
 # then (pcloudcc creates it before pCloud accepts anything), so reporting

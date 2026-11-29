@@ -21,11 +21,13 @@ on:
         required: false
         default: ''
         type: string
-      plain_login:
-        # Carries a source patch, so it gets a tag namespace of its own and
-        # never `latest`: nobody must end up with a patched image by pulling
-        # the usual tag. See PCLOUDCC_PLAIN_LOGIN in the Dockerfile.
-        description: 'Tick this to disable the retired pCloud digest login. Publishes the plain-login tag, never latest. Nothing goes in the field above for this'
+      digest_login:
+        # The inverse of what this input used to be. Plain login is the default
+        # now (PCLOUDCC_PLAIN_LOGIN=1 in the Dockerfile), because pCloud
+        # refuses the digest method, so a digest build gets the tag namespace
+        # of its own and never `latest`: nobody must end up with an image that
+        # cannot log in by pulling the usual tag.
+        description: 'Tick this to build upstream unchanged, with the retired digest login. Known not to work against pCloud today; for checking whether they restored it. Publishes the digest-login tag, never latest'
         required: false
         default: false
         type: boolean
@@ -84,10 +86,12 @@ jobs:
           fi
           # A ref that does not exist upstream otherwise fails a minute later
           # inside the build, as `fatal: couldn't find remote ref`, which reads
-          # like a build problem rather than a typo in the form. `plain-login`
-          # in particular is the tag this workflow *produces*: someone meaning
-          # to tick the checkbox types it here, and that is what happened the
-          # first time this input existed.
+          # like a build problem rather than a typo in the form. That is not
+          # hypothetical: the first dispatch of the login-method input had
+          # `plain-login` typed in here, which was the tag the workflow
+          # produced at the time, not a ref. A tag name is the obvious thing to
+          # reach for, so the lookup below catches it whatever the tag is
+          # called.
           #
           # ls-remote lists branches and tags but not a bare commit, so a
           # 40-char SHA is accepted without the lookup.
@@ -96,9 +100,8 @@ jobs:
                   https://github.com/lneely/pcloudcc-lneely.git "${REF}" >/dev/null 2>&1; then
             echo "ERROR: '${REF}' is not a branch, tag or commit of lneely/pcloudcc-lneely." >&2
             echo "       Leave pcloudcc_ref EMPTY to build the commit pinned in the Dockerfile." >&2
-            echo "       To disable pCloud's retired digest login, tick the 'plain_login'" >&2
-            echo "       checkbox instead: 'plain-login' is the image tag this workflow" >&2
-            echo "       produces, not an upstream ref." >&2
+            echo "       The plain login method is the default, so nothing goes here for" >&2
+            echo "       it; 'plain-login' was a tag this workflow produced, never a ref." >&2
             exit 1
           fi
 
@@ -166,7 +169,7 @@ jobs:
         env:
           REF: ${{ github.ref }}
           UPSTREAM_REF: ${{ inputs.pcloudcc_ref }}
-          PLAIN_LOGIN: ${{ inputs.plain_login }}
+          DIGEST_LOGIN: ${{ inputs.digest_login }}
           # Absent from some event payloads, so fall back rather than
           # misclassifying a scheduled release build as a dev build.
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -174,14 +177,14 @@ jobs:
           default_branch="${DEFAULT_BRANCH:-main}"
           latest=false
           edge_tag=
-          # Checked first and on its own: a patched build must never take
-          # `latest`, a branch tag, a dated tag or a semver tag, whichever ref
-          # it was dispatched from.
-          if [ "${PLAIN_LOGIN}" = "true" ]; then
+          # Checked first and on its own: a build that cannot log in must
+          # never take `latest`, a branch tag, a dated tag or a semver tag,
+          # whichever ref it was dispatched from.
+          if [ "${DIGEST_LOGIN}" = "true" ]; then
             # Combined with a pcloudcc_ref this still builds that ref - the
             # build argument is passed either way - but publishes it as
-            # `plain-login` alone, without the edge tag naming the ref.
-            channel=plainlogin
+            # `digest-login` alone, without the edge tag naming the ref.
+            channel=digestlogin
           elif [ -n "${UPSTREAM_REF}" ]; then
             channel=edge
             # Tags cannot contain '/'; 40 hex chars are more than needed.
@@ -200,8 +203,9 @@ jobs:
             echo "edge_tag=${edge_tag}"
           } >> "$GITHUB_OUTPUT"
           echo "Build channel: ${channel} (ref=${REF}, upstream=${UPSTREAM_REF:-pinned}, default branch=${default_branch})"
-          if [ "${channel}" = plainlogin ]; then
-            echo "PCLOUDCC_PLAIN_LOGIN=1: publishing as 'plain-login' only, not 'latest'."
+          if [ "${channel}" = digestlogin ]; then
+            echo "PCLOUDCC_PLAIN_LOGIN=0: upstream's digest login, which pCloud refuses."
+            echo "Publishing as 'digest-login' only, not 'latest'."
           fi
 
       - name: Extract metadata
@@ -225,15 +229,15 @@ jobs:
             type=ref,event=branch,enable=${{ steps.channel.outputs.name == 'release' }}
             type=ref,event=branch,prefix=dev-,enable=${{ steps.channel.outputs.name == 'dev' }}
             type=ref,event=pr
-            type=semver,pattern={{version}},enable=${{ steps.channel.outputs.name != 'plainlogin' }}
-            type=semver,pattern={{major}}.{{minor}},enable=${{ steps.channel.outputs.name != 'plainlogin' }}
+            type=semver,pattern={{version}},enable=${{ steps.channel.outputs.name != 'digestlogin' }}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ steps.channel.outputs.name != 'digestlogin' }}
             type=raw,value=latest,enable=${{ steps.channel.outputs.latest == 'true' }}
             type=schedule,pattern=weekly
             type=schedule,pattern=nightly
             type=raw,value={{date 'YYYY-MM-DD'}},enable=${{ github.event_name != 'pull_request' && steps.channel.outputs.name == 'release' }}
             type=sha,prefix=dev-,enable=${{ github.event_name != 'pull_request' && steps.channel.outputs.name == 'dev' }}
             type=raw,value=edge,enable=${{ steps.channel.outputs.name == 'edge' }}
-            type=raw,value=plain-login,enable=${{ steps.channel.outputs.name == 'plainlogin' }}
+            type=raw,value=digest-login,enable=${{ steps.channel.outputs.name == 'digestlogin' }}
             type=raw,value=${{ steps.channel.outputs.edge_tag || 'edge-unused' }},enable=${{ steps.channel.outputs.name == 'edge' }}
           # Makes the channel readable from the image itself (docker inspect),
           # not just inferable from the tag someone happened to pull it by.
@@ -258,7 +262,7 @@ jobs:
           # Empty keeps the commit pinned in the Dockerfile.
           build-args: |
             ${{ inputs.pcloudcc_ref != '' && format('PCLOUDCC_REF={0}', inputs.pcloudcc_ref) || '' }}
-            ${{ inputs.plain_login && 'PCLOUDCC_PLAIN_LOGIN=1' || '' }}
+            ${{ inputs.digest_login && 'PCLOUDCC_PLAIN_LOGIN=0' || '' }}
           # Scheduled runs exist solely to pick up Debian security updates, but
           # every layer — including `apt-get install` — is a cache hit as long as
           # the registry cache is attached and the base image digest is unchanged.
@@ -385,7 +389,7 @@ jobs:
           # Empty keeps the commit pinned in the Dockerfile.
           build-args: |
             ${{ inputs.pcloudcc_ref != '' && format('PCLOUDCC_REF={0}', inputs.pcloudcc_ref) || '' }}
-            ${{ inputs.plain_login && 'PCLOUDCC_PLAIN_LOGIN=1' || '' }}
+            ${{ inputs.digest_login && 'PCLOUDCC_PLAIN_LOGIN=0' || '' }}
           provenance: mode=max
           sbom: true
           # BuildKit reuses layers from the scan build above (same daemon), so

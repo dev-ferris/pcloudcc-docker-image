@@ -28,11 +28,19 @@ ARG PCLOUDCC_REF=93a99cd6add26ffc403113d1a8f7fca34274fa02
 # retried with `login`. Correct credentials are therefore reported as
 # BAD_LOGIN_DATA and the working method is never attempted.
 #
-# Default 0: this image builds upstream's code unchanged. Set to 1 to log in
-# with the plain method until upstream adds that fallback. Note the trade-off:
-# the password itself is then sent (inside TLS, as the web login does) instead
-# of a hash of it. See README.md "pCloud rejects correct credentials".
-ARG PCLOUDCC_PLAIN_LOGIN=0
+# Default 1, which is a deliberate departure from this project's usual rule of
+# building upstream unchanged: with the digest path pCloud refuses every login,
+# so an image faithful to upstream here is an image that cannot log in at all.
+# Confirmed by testing - the same credentials that produced BAD_LOGIN_DATA
+# succeed as soon as this is 1.
+#
+# The trade-off is that the password itself is sent inside the `login` call -
+# over TLS, exactly as the web login does it - instead of a hash of it. In
+# practice that happens once: pcloudcc saves an auth token and later starts use
+# that instead. Set to 0 to build upstream's code unchanged, for instance to
+# check whether pCloud has restored digest authentication.
+# See README.md "Why this image patches the login method".
+ARG PCLOUDCC_PLAIN_LOGIN=1
 
 # Dependencies per upstream doc/BUILD.md, plus:
 #   pkgconf       - the Makefile locates fuse3 and mbedtls with pkg-config

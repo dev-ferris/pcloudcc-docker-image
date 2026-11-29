@@ -610,21 +610,27 @@ CI fails if they differ.
 
 ## Troubleshooting
 
-### pCloud rejects correct credentials (`BAD_LOGIN_DATA`, API error 2000)
+### Why this image patches the login method
 
-**Symptom:** the web login at [my.pcloud.com](https://my.pcloud.com) works, but
-the container reports `BAD_LOGIN_DATA` on every attempt — with any account, and
-also when the password is typed in by hand rather than read from `.env` or a
-secret file.
+**Short version:** since late November 2026 pCloud no longer accepts *digest*
+authentication, which is the method pcloudcc tries first — and it reports the
+refusal as wrong credentials. This image therefore builds with that path
+disabled by default, so a login works out of the box. Nothing to configure.
 
-**Cause:** as of late November 2026 pCloud no longer evaluates *digest*
-authentication, which is the method pcloudcc tries first.
+That is a deliberate departure from this project's rule of building upstream
+unchanged. It is a one-line patch, and the reason is simple: an image faithful
+to upstream here is an image that cannot log in at all.
 
-The scheme works by fetching a short-lived digest from `getdigest` and sending
-`userinfo` with `username`, that `digest` and a `passworddigest`
-(`sha1(password + sha1_hex(lower(username)) + digest)`), so the password itself
-never crosses the wire. Probing the API shows that pCloud now ignores those
-parameters entirely — for one and the same unknown account:
+**The symptom it fixes:** the web login at [my.pcloud.com](https://my.pcloud.com)
+works, but the container reports `BAD_LOGIN_DATA` on every attempt — with any
+account, and also when the password is typed in by hand rather than read from
+`.env` or a secret file.
+
+**The evidence.** The digest scheme fetches a short-lived digest from
+`getdigest`, then sends `userinfo` with `username`, that `digest` and a
+`passworddigest` = `sha1(password + sha1_hex(lower(username)) + digest)`, so
+the password itself never crosses the wire. Probing the API for one and the
+same unknown account:
 
 | Sent to `userinfo` | Answer |
 |---|---|
@@ -635,64 +641,55 @@ parameters entirely — for one and the same unknown account:
 
 A valid digest is answered exactly like sending nothing, and garbage is
 indistinguishable from a correct digest. Were the digest still being verified,
-it would have to produce `2000` ("checked, failed") like the plain-password
-control does at the same endpoint.
+it would have to answer `2000` ("checked, failed") like the plain-password
+control does at the same endpoint. Confirmed from the other end too: the same
+credentials that produced `BAD_LOGIN_DATA` log in immediately once the digest
+path is skipped.
 
-pcloudcc is then trapped by the order of its own error handling
-(`pclsync/pdiff.c`): `digest = 1` before the login loop makes the digest call
-the first attempt, and the `result == 2000` branch is evaluated *before* the
-`result == 2237` branch that exists precisely to set `digest = 0` and retry
-with the plain `login` method. So the refusal is reported as "bad login data"
-and the method that still works is never tried.
+**Why pcloudcc does not fall back by itself.** In `pclsync/pdiff.c`,
+`digest = 1` before the login loop makes the digest call the first attempt, and
+the `result == 2000` branch is evaluated *before* the `result == 2237` branch
+that exists precisely to set `digest = 0` and retry with the plain `login`
+method. So the refusal is reported as bad credentials and the method that still
+works is never tried. The real fix belongs upstream, and is not "drop digest"
+but: fall back to `login` once when a *digest* attempt is refused. That stays
+correct if pCloud ever re-enables it.
 
-**Workaround:** build with `PCLOUDCC_PLAIN_LOGIN=1` to skip the digest path.
-It is off by default, so the published images build upstream's code unchanged.
+**The trade-off.** The password is sent inside the `login` call — over TLS,
+exactly as the web login does it — instead of a hash of it. In practice that
+happens once: after a successful login pcloudcc saves an auth token and later
+starts use that instead, which is why `PCLOUD_PASSWORD` can be removed again
+afterwards. 2FA is unaffected: `login` answers with error 2297, pcloudcc
+reports `TFA_REQUIRED`, and the code from `PCLOUD_TOTP_SECRET` is supplied as
+before.
 
-```yaml
-services:
-  pcloud:
-    build:
-      context: .
-      args:
-        PCLOUDCC_PLAIN_LOGIN: "1"
+**Every start says which method it used**, so it never has to be inferred from
+`debug.log`:
+
+```
+Login method: plain (the default; pCloud no longer accepts digest authentication)
+Login method: digest (upstream default, refused by pCloud)
 ```
 
-Or, building by hand — note the absence of `--platform`, so only your own
-architecture is built:
+The second line comes with a warning explaining what it means, and appears only
+for an image deliberately built that way — or one built before this became the
+default.
+
+**To build upstream unchanged anyway**, for instance to check whether pCloud has
+restored digest authentication:
 
 ```bash
-docker build --build-arg PCLOUDCC_PLAIN_LOGIN=1 -t pcloudcc-plain-login .
+docker build --build-arg PCLOUDCC_PLAIN_LOGIN=0 -t pcloudcc-digest .
 ```
 
-If you deploy the published images rather than building locally, run the
-**Build and publish** workflow manually with `plain_login` ticked. That build
-is published as `plain-login` / `plain-login-alpine` only — never `latest`, a
-branch, dated or semver tag — so a patched image cannot reach anyone pulling
-the usual tag:
+Or run the **Build and publish** workflow manually with `digest_login` ticked.
+That build is published as `digest-login` / `digest-login-alpine` only — never
+`latest`, a branch, dated or semver tag — so an image that cannot log in never
+reaches anyone pulling the usual tag.
 
-```yaml
-image: ghcr.io/dev-ferris/pcloudcc-docker-image:plain-login
-```
-
-Either way the container names the method it was built with on every start, so
-you never have to infer it from `debug.log`:
-
-```
-Login method: plain (built with PCLOUDCC_PLAIN_LOGIN=1; pCloud's digest login is skipped)
-Login method: digest (upstream default)
-```
-
-The trade-off: the password is then sent to pCloud inside the `login` call —
-over TLS, exactly as the web login does it — instead of a hash of it. 2FA is
-unaffected: `login` answers with error 2297, pcloudcc reports `TFA_REQUIRED`
-and the code from `PCLOUD_TOTP_SECRET` is supplied as before.
-
-The build fails loudly if the line it patches is not found exactly once, so a
-future upstream change cannot silently produce an unpatched image.
-
-The real fix belongs upstream, and is not "drop digest" but: fall back to
-`login` once when a *digest* attempt is refused, instead of treating it as bad
-credentials. That stays correct if pCloud ever re-enables digest auth.
+The patch step fails the build if the line it rewrites is not found exactly
+once, so a future upstream change cannot silently produce an image whose login
+method is not what its marker claims.
 
 ### `handshake failed, return code was -26880` in debug.log
 
@@ -717,7 +714,7 @@ the dead ends by itself, but the full list is worth knowing:
 | `CONNECTING`, `SCANNING` | Normal during startup | Wait |
 | `OFFLINE` | No connection to pCloud's API | Check the network; if pCloud rotated its certificates, a newer upstream commit is needed (see [Updating](#updating)) |
 | `LOGIN_REQUIRED` | Credentials are being supplied | Normal once at startup; see the loop below if it repeats |
-| `BAD_LOGIN_DATA` | pCloud answered API error 2000, "Log in failed": e-mail **and** password were refused as a pair | Verify the password at [my.pcloud.com](https://my.pcloud.com) and check `PCLOUD_USER` — a wrong username gives this same error |
+| `BAD_LOGIN_DATA` | pCloud answered API error 2000, "Log in failed" | First check the `Login method:` line at startup: a `digest` build gets this for correct credentials too (see [above](#why-this-image-patches-the-login-method)). On a `plain` build it means the e-mail **and** password were refused as a pair — verify the password at [my.pcloud.com](https://my.pcloud.com) and check `PCLOUD_USER`, since a wrong username gives the same error |
 | `BAD_TFA_CODE` | The 2FA code was wrong or expired | Check `PCLOUD_TOTP_SECRET` and the host clock; TOTP codes are derived from the current time |
 | `TFA_REQUIRED` | 2FA is enabled, no code supplied | Set `PCLOUD_TOTP_SECRET` (a fixed `PCLOUD_2FA` code expires after ~30s) |
 | `BAD_LOGIN_TOKEN` | The saved token in `data.db` is no longer accepted | Remove the `pconfig` volume to force a password login |
