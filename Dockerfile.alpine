@@ -91,7 +91,9 @@ RUN git init -q \
          [ "$(grep -c '^  digest = 1;$' pclsync/pdiff.c)" = "1" ] \
          && sed -i 's/^  digest = 1;$/  digest = 0;/' pclsync/pdiff.c \
          && grep -q '^  digest = 0;$' pclsync/pdiff.c \
+         && echo plain > /build/login-method \
          && echo "PCLOUDCC_PLAIN_LOGIN=1: digest login disabled, using plain login"; \
+       else echo digest > /build/login-method; \
        fi \
     && CFLAGS="-I/build/compat" make -j"$(nproc)" FORCE_FUSE=3 \
     && strip pcloudcc \
@@ -142,6 +144,11 @@ RUN --mount=type=bind,from=builder,source=/build/runtime-deps,target=/tmp/runtim
 COPY --from=builder /build/pcloudcc /usr/local/bin/pcloudcc
 # The upstream commit the binary was actually built from.
 COPY --from=builder /build/pcloudcc.commit /usr/local/share/pcloudcc/upstream-commit
+
+# Which login method the binary was built with (see PCLOUDCC_PLAIN_LOGIN
+# above). The entrypoint prints it at startup, so it can be read off
+# `docker logs` instead of being inferred from pcloudcc's debug.log.
+COPY --from=builder /build/login-method /usr/local/share/pcloudcc/login-method
 COPY --chmod=644 common.sh /usr/local/lib/pcloudcc/common.sh
 COPY --chmod=755 entrypoint.sh /entrypoint.sh
 COPY --chmod=755 healthcheck.sh /healthcheck.sh

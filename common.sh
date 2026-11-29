@@ -6,6 +6,9 @@
 # scripts outside of it; pcloudcc itself always uses /root/.pcloud.
 : "${PCLOUD_DATA_DB:=/root/.pcloud/data.db}"
 : "${PCLOUD_SECRETS_DIR:=/run/secrets}"
+# Written by the build; holds "plain" or "digest". See PCLOUDCC_PLAIN_LOGIN
+# in the Dockerfile.
+: "${PCLOUD_LOGIN_METHOD_FILE:=/usr/local/share/pcloudcc/login-method}"
 
 # The mount point pcloudcc uses. ENABLE_BINDFS=1 is a deprecated alias that
 # moves it to BINDFS_TARGET (see apply_bindfs_compat in entrypoint.sh).
