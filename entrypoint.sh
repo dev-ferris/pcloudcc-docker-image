@@ -247,6 +247,18 @@ load_secrets() {
   fi
 }
 
+# Names the login method this image was built with. Without it, the only way
+# to tell is to find "got digest" in pcloudcc's debug.log - which cost two
+# rounds of debugging once already, because a build argument that never
+# reached the build looks exactly like a workaround that does not help.
+log_login_method() {
+  if [ "$(cat "${PCLOUD_LOGIN_METHOD_FILE}" 2>/dev/null)" = "plain" ]; then
+    echo "Login method: plain (built with PCLOUDCC_PLAIN_LOGIN=1; pCloud's digest login is skipped)"
+  else
+    echo "Login method: digest (upstream default)"
+  fi
+}
+
 log_provided_secrets() {
   [ -n "${PCLOUD_2FA}" ]          && echo "2FA code: provided"
   [ -n "${PCLOUD_TOTP_SECRET}" ]  && echo "TOTP secret: provided (codes generated automatically)"
@@ -651,6 +663,7 @@ warn_legacy_mount_point
 load_secrets
 clear_stale_mount "${PCLOUD_MOUNT}" || exit 1
 prepare_mount_point
+log_login_method
 log_provided_secrets
 
 # Set only after validation, so an early error is not followed by a

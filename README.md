@@ -657,10 +657,29 @@ services:
         PCLOUDCC_PLAIN_LOGIN: "1"
 ```
 
-Or, building by hand:
+Or, building by hand — note the absence of `--platform`, so only your own
+architecture is built:
 
 ```bash
 docker build --build-arg PCLOUDCC_PLAIN_LOGIN=1 -t pcloudcc-plain-login .
+```
+
+If you deploy the published images rather than building locally, run the
+**Build and publish** workflow manually with `plain_login` ticked. That build
+is published as `plain-login` / `plain-login-alpine` only — never `latest`, a
+branch, dated or semver tag — so a patched image cannot reach anyone pulling
+the usual tag:
+
+```yaml
+image: ghcr.io/dev-ferris/pcloudcc-docker-image:plain-login
+```
+
+Either way the container names the method it was built with on every start, so
+you never have to infer it from `debug.log`:
+
+```
+Login method: plain (built with PCLOUDCC_PLAIN_LOGIN=1; pCloud's digest login is skipped)
+Login method: digest (upstream default)
 ```
 
 The trade-off: the password is then sent to pCloud inside the `login` call —

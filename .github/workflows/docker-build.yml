@@ -21,6 +21,14 @@ on:
         required: false
         default: ''
         type: string
+      plain_login:
+        # Carries a source patch, so it gets a tag namespace of its own and
+        # never `latest`: nobody must end up with a patched image by pulling
+        # the usual tag. See PCLOUDCC_PLAIN_LOGIN in the Dockerfile.
+        description: 'Disable the retired pCloud digest login (PCLOUDCC_PLAIN_LOGIN=1); published only as plain-login, never latest'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   # Serialize builds per ref so scheduled/upstream-triggered runs don't race with
@@ -139,6 +147,7 @@ jobs:
         env:
           REF: ${{ github.ref }}
           UPSTREAM_REF: ${{ inputs.pcloudcc_ref }}
+          PLAIN_LOGIN: ${{ inputs.plain_login }}
           # Absent from some event payloads, so fall back rather than
           # misclassifying a scheduled release build as a dev build.
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -146,7 +155,15 @@ jobs:
           default_branch="${DEFAULT_BRANCH:-main}"
           latest=false
           edge_tag=
-          if [ -n "${UPSTREAM_REF}" ]; then
+          # Checked first and on its own: a patched build must never take
+          # `latest`, a branch tag, a dated tag or a semver tag, whichever ref
+          # it was dispatched from.
+          if [ "${PLAIN_LOGIN}" = "true" ]; then
+            # Combined with a pcloudcc_ref this still builds that ref - the
+            # build argument is passed either way - but publishes it as
+            # `plain-login` alone, without the edge tag naming the ref.
+            channel=plainlogin
+          elif [ -n "${UPSTREAM_REF}" ]; then
             channel=edge
             # Tags cannot contain '/'; 40 hex chars are more than needed.
             edge_tag="edge-$(printf '%s' "${UPSTREAM_REF}" | tr '/' '-' | cut -c1-40)"
@@ -164,6 +181,9 @@ jobs:
             echo "edge_tag=${edge_tag}"
           } >> "$GITHUB_OUTPUT"
           echo "Build channel: ${channel} (ref=${REF}, upstream=${UPSTREAM_REF:-pinned}, default branch=${default_branch})"
+          if [ "${channel}" = plainlogin ]; then
+            echo "PCLOUDCC_PLAIN_LOGIN=1: publishing as 'plain-login' only, not 'latest'."
+          fi
 
       - name: Extract metadata
         id: meta
@@ -186,14 +206,15 @@ jobs:
             type=ref,event=branch,enable=${{ steps.channel.outputs.name == 'release' }}
             type=ref,event=branch,prefix=dev-,enable=${{ steps.channel.outputs.name == 'dev' }}
             type=ref,event=pr
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{version}},enable=${{ steps.channel.outputs.name != 'plainlogin' }}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ steps.channel.outputs.name != 'plainlogin' }}
             type=raw,value=latest,enable=${{ steps.channel.outputs.latest == 'true' }}
             type=schedule,pattern=weekly
             type=schedule,pattern=nightly
             type=raw,value={{date 'YYYY-MM-DD'}},enable=${{ github.event_name != 'pull_request' && steps.channel.outputs.name == 'release' }}
             type=sha,prefix=dev-,enable=${{ github.event_name != 'pull_request' && steps.channel.outputs.name == 'dev' }}
             type=raw,value=edge,enable=${{ steps.channel.outputs.name == 'edge' }}
+            type=raw,value=plain-login,enable=${{ steps.channel.outputs.name == 'plainlogin' }}
             type=raw,value=${{ steps.channel.outputs.edge_tag || 'edge-unused' }},enable=${{ steps.channel.outputs.name == 'edge' }}
           # Makes the channel readable from the image itself (docker inspect),
           # not just inferable from the tag someone happened to pull it by.
@@ -216,7 +237,9 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           # Empty keeps the commit pinned in the Dockerfile.
-          build-args: ${{ inputs.pcloudcc_ref != '' && format('PCLOUDCC_REF={0}', inputs.pcloudcc_ref) || '' }}
+          build-args: |
+            ${{ inputs.pcloudcc_ref != '' && format('PCLOUDCC_REF={0}', inputs.pcloudcc_ref) || '' }}
+            ${{ inputs.plain_login && 'PCLOUDCC_PLAIN_LOGIN=1' || '' }}
           # Scheduled runs exist solely to pick up Debian security updates, but
           # every layer — including `apt-get install` — is a cache hit as long as
           # the registry cache is attached and the base image digest is unchanged.
@@ -341,7 +364,9 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           # Empty keeps the commit pinned in the Dockerfile.
-          build-args: ${{ inputs.pcloudcc_ref != '' && format('PCLOUDCC_REF={0}', inputs.pcloudcc_ref) || '' }}
+          build-args: |
+            ${{ inputs.pcloudcc_ref != '' && format('PCLOUDCC_REF={0}', inputs.pcloudcc_ref) || '' }}
+            ${{ inputs.plain_login && 'PCLOUDCC_PLAIN_LOGIN=1' || '' }}
           provenance: mode=max
           sbom: true
           # BuildKit reuses layers from the scan build above (same daemon), so

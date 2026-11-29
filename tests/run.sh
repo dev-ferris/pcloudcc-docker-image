@@ -201,6 +201,7 @@ run_entrypoint() {
     PCLOUDCC_LIB="${ROOT}/common.sh" \
     PCLOUD_DATA_DB="${DB}" \
     PCLOUD_SECRETS_DIR="${SECRETS}" \
+    PCLOUD_LOGIN_METHOD_FILE="${WORK}/login-method" \
     PCLOUD_USER=user@example.com \
     PCLOUD_MOUNT="${MNT}" \
     MOUNT_TIMEOUT=20 \
@@ -308,6 +309,29 @@ check "first login: TOTP code passed with -t" grep -q -- '-s -t 123456' "${OUT}/
 check "first login: restarted daemon has no secrets" no_secrets_in "${OUT}/env-daemon"
 check_log "first login: success reported only once the mount is up" \
   "First-time login: mount ready"
+
+# The image says which login method it was built with, so an inactive
+# PCLOUDCC_PLAIN_LOGIN cannot be mistaken for a workaround that did not help.
+reset_state
+touch "${DB}"
+printf 'plain\n' > "${WORK}/login-method"
+run_entrypoint
+check_log "login method: plain is named" "Login method: plain"
+check_not "login method: plain does not claim the default" log_has "upstream default"
+
+reset_state
+touch "${DB}"
+printf 'digest\n' > "${WORK}/login-method"
+run_entrypoint
+check_log "login method: digest is named" "Login method: digest (upstream default)"
+
+# An image built before the marker existed must not look like a patched one.
+reset_state
+touch "${DB}"
+rm -f "${WORK}/login-method"
+run_entrypoint
+check_log "login method: missing marker reads as the default" \
+  "Login method: digest (upstream default)"
 
 # A rejected login must be named and must not be retried: data.db exists by
 # then (pcloudcc creates it before pCloud accepts anything), so reporting

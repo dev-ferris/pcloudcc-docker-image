@@ -36,10 +36,18 @@ ARG PCLOUDCC_PLAIN_LOGIN=0
 
 # Dependencies per upstream doc/BUILD.md. No Boost: upstream uses the vendored
 # CLI11.hpp since lneely#396.
+#
+# pkg-config: the Makefile locates fuse3 and mbedtls with it, as the Alpine
+# variant already notes. Without it every lookup falls back to a hardcoded
+# guess, and the mbedtls one guesses wrong - it links `-L/usr/local/lib`, which
+# is empty here, and only works because the linker's default paths happen to
+# hold the libraries. `-D_FILE_OFFSET_BITS=64` does not depend on it: the
+# Makefile sets that separately for both CFLAGS and CXXFLAGS.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     ca-certificates \
     build-essential \
+    pkg-config \
     libfuse3-dev \
     libudev-dev \
     libmbedtls-dev \
@@ -59,7 +67,9 @@ RUN git init -q \
          [ "$(grep -c '^  digest = 1;$' pclsync/pdiff.c)" = "1" ] \
          && sed -i 's/^  digest = 1;$/  digest = 0;/' pclsync/pdiff.c \
          && grep -q '^  digest = 0;$' pclsync/pdiff.c \
+         && echo plain > /build/login-method \
          && echo "PCLOUDCC_PLAIN_LOGIN=1: digest login disabled, using plain login"; \
+       else echo digest > /build/login-method; \
        fi \
     && make -j"$(nproc)" \
     && strip pcloudcc
@@ -113,6 +123,11 @@ COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certifi
 COPY --from=builder /build/pcloudcc /usr/local/bin/pcloudcc
 # The upstream commit the binary was actually built from.
 COPY --from=builder /build/pcloudcc.commit /usr/local/share/pcloudcc/upstream-commit
+
+# Which login method the binary was built with (see PCLOUDCC_PLAIN_LOGIN
+# above). The entrypoint prints it at startup, so it can be read off
+# `docker logs` instead of being inferred from pcloudcc's debug.log.
+COPY --from=builder /build/login-method /usr/local/share/pcloudcc/login-method
 COPY --chmod=644 common.sh /usr/local/lib/pcloudcc/common.sh
 COPY --chmod=755 entrypoint.sh /entrypoint.sh
 COPY --chmod=755 healthcheck.sh /healthcheck.sh
