@@ -138,6 +138,25 @@ case " \$* " in
             touch "${DB}" ;;
   *)        echo "\$*" > "${OUT}/argv-daemon"; env > "${OUT}/env-daemon" ;;
 esac
+# A status that clears up on its own: reported once, then the mount appears.
+# pcloudcc does this with TFA_REQUIRED on every successful 2FA login.
+if [ -f "${OUT}/transient-status" ]; then
+  echo "Down: Everything Downloaded| Up: Everything Uploaded, status is \$(cat "${OUT}/transient-status")"
+fi
+# A rejected login: report the status and never mount, then keep retrying
+# against a stdin that is /dev/null - what pcloudcc does when pCloud refuses
+# the credentials. Bounded so a test cannot hang if nothing kills the stub.
+if [ -f "${OUT}/fail-status" ]; then
+  echo "Down: Everything Downloaded| Up: Everything Uploaded, status is \$(cat "${OUT}/fail-status")"
+  _i=0
+  while [ "\${_i}" -lt 30 ]; do
+    echo "Please, enter password"
+    echo "logging in"
+    sleep 1
+    _i=\$((_i + 1))
+  done
+  exit 0
+fi
 touch "${OUT}/mounted" "${MNT}/file"
 mkdir -p "${MNT}/Crypto Folder"
 EOF
@@ -220,6 +239,10 @@ check_log() {
 }
 rc_is() { [ "$(cat "${OUT}/rc")" = "$1" ]; }
 
+# dir_not_empty_at <dir>: true when the directory has any entry. Used to
+# assert that temporary files were cleaned up.
+dir_not_empty_at() { [ -n "$(find "$1" -mindepth 1 -print -quit 2>/dev/null)" ]; }
+
 # ============================================================================
 # entrypoint.sh
 # ============================================================================
@@ -283,6 +306,87 @@ check "first login: password handed over as PCLOUD_ACCOUNT_PASSWORD" \
   grep -qx 'PCLOUD_ACCOUNT_PASSWORD=filepw' "${OUT}/env-login"
 check "first login: TOTP code passed with -t" grep -q -- '-s -t 123456' "${OUT}/argv-login"
 check "first login: restarted daemon has no secrets" no_secrets_in "${OUT}/env-daemon"
+check_log "first login: success reported only once the mount is up" \
+  "First-time login: mount ready"
+
+# A rejected login must be named and must not be retried: data.db exists by
+# then (pcloudcc creates it before pCloud accepts anything), so reporting
+# success on its mere existence is exactly the bug being guarded against.
+reset_state
+printf 'filepw' > "${SECRETS}/pcloud_password"
+printf 'BAD_LOGIN_DATA' > "${OUT}/fail-status"
+run_entrypoint
+check_log "bad login: names the status" "pcloudcc reports BAD_LOGIN_DATA"
+check_log "bad login: explains pCloud's error 2000" "API error 2000"
+check_log "bad login: points at the username too" "PCLOUD_USER is not the account's e-mail"
+check_log "bad login: rules 2FA out" "BAD_TFA_CODE"
+check_log "bad login: says it will not retry" "Not retrying"
+check_not "bad login: does not claim credentials were saved" \
+  log_has "credentials saved"
+check_not "bad login: does not claim the login succeeded" log_has "login successful"
+check "bad login: does not restart pcloudcc as a daemon" test ! -e "${OUT}/argv-daemon"
+rm -f "${OUT}/fail-status"
+
+# The capture file must not outlive the login phase. TMPDIR gives mktemp a
+# directory of its own, so "nothing left" can actually be asserted.
+reset_state
+mkdir -p "${WORK}/tmpdir"
+printf 'filepw' > "${SECRETS}/pcloud_password"
+run_entrypoint TMPDIR="${WORK}/tmpdir"
+check_not "capture file: removed after a successful login" \
+  dir_not_empty_at "${WORK}/tmpdir"
+
+reset_state
+mkdir -p "${WORK}/tmpdir"
+printf 'filepw' > "${SECRETS}/pcloud_password"
+printf 'BAD_LOGIN_DATA' > "${OUT}/fail-status"
+run_entrypoint TMPDIR="${WORK}/tmpdir"
+check_not "capture file: removed after a rejected login" \
+  dir_not_empty_at "${WORK}/tmpdir"
+rm -f "${OUT}/fail-status"
+
+# A wrong TOTP code is a different failure and gets its own advice.
+reset_state
+printf 'filepw' > "${SECRETS}/pcloud_password"
+printf 'JBSWY3DP' > "${SECRETS}/pcloud_totp_secret"
+printf 'BAD_TFA_CODE' > "${OUT}/fail-status"
+run_entrypoint
+check_log "bad 2FA code: names the status" "pcloudcc reports BAD_TFA_CODE"
+check_log "bad 2FA code: mentions the clock" "host clock is accurate"
+rm -f "${OUT}/fail-status"
+
+# TFA_REQUIRED shows up for a moment on every successful 2FA login, because
+# pcloudcc sets it before handing over the code. It must not abort the login.
+reset_state
+printf 'filepw' > "${SECRETS}/pcloud_password"
+printf 'JBSWY3DP' > "${SECRETS}/pcloud_totp_secret"
+printf 'TFA_REQUIRED' > "${OUT}/transient-status"
+run_entrypoint
+check "transient TFA_REQUIRED: login still completes" rc_is 0
+check_log "transient TFA_REQUIRED: mount reported ready" "First-time login: mount ready"
+check_not "transient TFA_REQUIRED: not treated as a failure" log_has "pCloud refused the login"
+rm -f "${OUT}/transient-status"
+
+# ...but with no code supplied at all it is the whole explanation.
+reset_state
+printf 'filepw' > "${SECRETS}/pcloud_password"
+printf 'TFA_REQUIRED' > "${OUT}/fail-status"
+run_entrypoint
+check_log "missing 2FA code: names the status" "pcloudcc reports TFA_REQUIRED"
+check_log "missing 2FA code: suggests PCLOUD_TOTP_SECRET" "Set"
+rm -f "${OUT}/fail-status"
+
+# Saved credentials that stopped working: the daemon's output is not captured
+# there, so the mount timing out is the only signal - say what it means.
+reset_state
+touch "${DB}"
+printf 'BAD_LOGIN_DATA' > "${OUT}/fail-status"
+run_entrypoint MOUNT_TIMEOUT=4
+check_log "stuck daemon: warns about the mount" "has not mounted"
+check_log "stuck daemon: explains the password loop" "Please, enter password"
+check_log "stuck daemon: names the log level that shows the API error" \
+  "PCLOUD_LOG_LEVEL=NOTICE"
+rm -f "${OUT}/fail-status"
 
 # No password and no saved credentials: print instructions and idle.
 reset_state
