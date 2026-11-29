@@ -28,6 +28,11 @@ set -eu
 : "${GID:=1000}"
 
 PCLOUD_PID=""
+# Set while the first-time login's output is being captured; see
+# start_login_capture().
+LOGIN_LOG=""
+LOGIN_LOG_PID=""
+LOGIN_FATAL_RE=""
 
 # ============================================================================
 # Process / mount helpers
@@ -335,6 +340,138 @@ prepare_mount_point() {
 }
 
 # ============================================================================
+# Login diagnosis
+# ============================================================================
+
+# pcloudcc prints every status change to stdout ("status is READY",
+# "status is BAD_LOGIN_DATA", ...). Some of those states are dead ends: no
+# amount of waiting clears them, because pCloud will keep refusing the same
+# credentials. Catching them turns a silent 'did not become ready within
+# ${MOUNT_TIMEOUT}s' into the actual reason.
+#
+# Capturing is confined to the bounded first-time login. The long-running
+# daemon writes to the container log directly: scanning its output would mean
+# either a pipe this script must keep draining for the container's whole life
+# - pcloudcc stalls once a pipe nobody reads fills up - or a capture file in
+# tmpfs that grows without bound over the months this container is meant to
+# run. warn_if_login_stuck() covers that case instead.
+start_login_capture() {
+  LOGIN_LOG=$(mktemp) || die "cannot create a temporary file for the login log"
+  # Forward the captured output to the container log as it arrives, so the
+  # live view in `docker logs` is unchanged.
+  tail -f -n +1 "${LOGIN_LOG}" &
+  LOGIN_LOG_PID=$!
+}
+
+# `tail -f` polls once per second, so it is given a moment to drain what
+# pcloudcc wrote last - otherwise the decisive status line is missing from
+# `docker logs`, which is the one place an operator will look.
+stop_login_capture() {
+  [ -n "${LOGIN_LOG_PID}" ] || return 0
+  sleep 2
+  kill "${LOGIN_LOG_PID}" 2>/dev/null || true
+  wait "${LOGIN_LOG_PID}" 2>/dev/null || true
+  LOGIN_LOG_PID=""
+  rm -f "${LOGIN_LOG}"
+  LOGIN_LOG=""
+}
+
+# Prints the last dead-end login state seen in the captured output, or nothing.
+# ERE via grep: BusyBox sed does not reliably support \| alternation.
+login_failure_status() {
+  [ -n "${LOGIN_LOG}" ] || return 0
+  grep -oE "status is (${LOGIN_FATAL_RE})" "${LOGIN_LOG}" 2>/dev/null \
+    | tail -n 1 | sed 's/^status is //'
+}
+
+# Explains $1, one of the status words from status2string() in upstream's
+# pclsync_lib.cpp. ACCOUT_EXPIRED is upstream's spelling (sic); the corrected
+# one is matched too in case that typo is ever fixed.
+explain_login_failure() {
+  echo "ERROR: pCloud refused the login - pcloudcc reports $1." >&2
+  case "$1" in
+    BAD_LOGIN_DATA)
+      echo "       pCloud answered API error 2000 ('Log in failed'), which means the" >&2
+      echo "       account e-mail and the password were rejected as a pair:" >&2
+      echo "         - the password is wrong or has been changed, or" >&2
+      echo "         - PCLOUD_USER is not the account's e-mail address. A wrong" >&2
+      echo "           username produces exactly this same error." >&2
+      echo "       2FA is not the cause here: a wrong or expired code reports" >&2
+      echo "       BAD_TFA_CODE, and a missing one TFA_REQUIRED." >&2
+      echo "       Check the password by signing in at https://my.pcloud.com, then" >&2
+      echo "       update PCLOUD_PASSWORD or the pcloud_password secret." >&2
+      ;;
+    BAD_TFA_CODE)
+      echo "       The 2FA code was rejected. With PCLOUD_TOTP_SECRET, check that the" >&2
+      echo "       secret is the base32 string pCloud showed when 2FA was enabled, and" >&2
+      echo "       that the host clock is accurate - TOTP codes are derived from the" >&2
+      echo "       current time, so a drifting clock breaks every code. With a fixed" >&2
+      echo "       PCLOUD_2FA code, it has almost certainly expired (~30s of validity);" >&2
+      echo "       use PCLOUD_TOTP_SECRET for unattended logins." >&2
+      ;;
+    TFA_REQUIRED)
+      echo "       The account has 2FA enabled, but no code was supplied. Set" >&2
+      echo "       PCLOUD_TOTP_SECRET to the base32 secret from pCloud so that codes" >&2
+      echo "       are generated on every login." >&2
+      ;;
+    BAD_LOGIN_TOKEN)
+      echo "       The saved authentication token is no longer accepted. Remove the" >&2
+      echo "       pconfig volume so the next start logs in with the password again." >&2
+      ;;
+    USER_MISMATCH)
+      echo "       ${PCLOUD_DATA_DB} belongs to a different pCloud account than" >&2
+      echo "       PCLOUD_USER ('${PCLOUD_USER}'). Correct PCLOUD_USER, or remove the" >&2
+      echo "       pconfig volume to start over." >&2
+      ;;
+    ACCOUT_EXPIRED|ACCOUNT_EXPIRED)
+      echo "       The pCloud subscription has expired; the account cannot be used" >&2
+      echo "       until it is renewed." >&2
+      ;;
+  esac
+  echo "       The Troubleshooting section of README.md lists every login state." >&2
+}
+
+# A login pCloud will keep refusing: stop pcloudcc and idle instead of
+# exiting. Exiting looks tidier but is worse in practice - with
+# `restart: unless-stopped` the container would restart in a loop and re-send
+# credentials pCloud has already rejected, until its per-IP login rate limit
+# trips (API error 4000) on top of the original problem. Idling keeps the
+# diagnosis in `docker logs`, and the healthcheck reports unhealthy either way.
+abort_login() {
+  stop_login_capture
+  stop_pcloudcc
+  echo "Not retrying, so the rejected credentials are not sent in a restart loop." >&2
+  echo "Fix the cause above, then restart the container." >&2
+  exec sleep infinity
+}
+
+# With saved credentials in data.db the daemon's status cannot be read back
+# here (see start_login_capture), so the mount is all there is to go by. When
+# it never appears, say what the log above most likely means: pcloudcc asks
+# for a password on stdin, which is /dev/null here, so a rejected login turns
+# into an endless retry with an empty password rather than an error.
+warn_if_login_stuck() {
+  _elapsed=0
+  until mount_ready "${PCLOUD_MOUNT}"; do
+    kill -0 "${PCLOUD_PID}" 2>/dev/null || return 0
+    _elapsed=$((_elapsed + 2))
+    if [ "${_elapsed}" -ge "${MOUNT_TIMEOUT}" ]; then
+      echo "WARNING: pcloudcc has not mounted '${PCLOUD_MOUNT}' within ${MOUNT_TIMEOUT}s." >&2
+      echo "         If the log above repeats 'Please, enter password' and 'logging in'," >&2
+      echo "         pCloud rejected the saved credentials. Look for the last" >&2
+      echo "         'status is ...' line before that loop began: BAD_LOGIN_DATA means" >&2
+      echo "         the account e-mail and password were refused, BAD_LOGIN_TOKEN that" >&2
+      echo "         the saved token was. See Troubleshooting in README.md." >&2
+      echo "         PCLOUD_LOG_LEVEL=NOTICE additionally records pCloud's own error" >&2
+      echo "         code in ${PCLOUD_DATA_DB%/*}/debug.log." >&2
+      return 1
+    fi
+    sleep 2
+  done
+  return 0
+}
+
+# ============================================================================
 # pcloudcc lifecycle
 # ============================================================================
 
@@ -347,7 +484,13 @@ spawn_pcloudcc() {
   [ -z "${PCLOUD_CACHE_SIZE}" ] || set -- "$@" --cache-size "${PCLOUD_CACHE_SIZE}"
   [ -z "${PCLOUD_LOG_LEVEL}" ]  || set -- "$@" --log-level  "${PCLOUD_LOG_LEVEL}"
   [ -z "${PCLOUD_FUSE_OPTS}" ]  || set -- "$@" --fuse-opts  "${PCLOUD_FUSE_OPTS}"
-  pcloudcc "$@" < /dev/null &
+  # With a capture active the output goes through the file that
+  # login_failure_status() reads; a `tail -f` forwards it to the container log.
+  if [ -n "${LOGIN_LOG}" ]; then
+    pcloudcc "$@" < /dev/null >> "${LOGIN_LOG}" 2>&1 &
+  else
+    pcloudcc "$@" < /dev/null &
+  fi
   PCLOUD_PID=$!
 }
 
@@ -378,6 +521,8 @@ cleanup() {
     echo "Stopping pcloudcc gracefully..."
   fi
   stop_pcloudcc
+  # Only ever active when the shutdown lands mid first-time login.
+  stop_login_capture
 }
 
 # Logs in once with -s (saves credentials to data.db), then restarts pcloudcc
@@ -400,6 +545,13 @@ first_time_login() {
   echo "No saved credentials found — performing automatic first-time login."
   _tfa_code="$(compute_tfa_code)" || exit 1
 
+  # TFA_REQUIRED is a dead end only when no code was supplied: with one, that
+  # status appears for a moment on every successful 2FA login, because
+  # pcloudcc sets it before handing the code over.
+  LOGIN_FATAL_RE='BAD_LOGIN_DATA|BAD_LOGIN_TOKEN|BAD_TFA_CODE|USER_MISMATCH|ACCOUT_EXPIRED|ACCOUNT_EXPIRED'
+  [ -n "${_tfa_code}" ] || LOGIN_FATAL_RE="${LOGIN_FATAL_RE}|TFA_REQUIRED"
+  start_login_capture
+
   # Without -p, pcloudcc reads the password from PCLOUD_ACCOUNT_PASSWORD.
   # Exported for this one process only and removed again right after.
   echo "Starting pCloud command client (first-time login mode)"
@@ -411,27 +563,33 @@ first_time_login() {
   fi
   unset PCLOUD_ACCOUNT_PASSWORD PCLOUD_PASSWORD _tfa_code
 
-  # data.db appears early in the login; the populated mount is the first
-  # reliable sign that login actually succeeded.
+  # data.db is NOT a sign of success: pcloudcc creates it early in the login,
+  # before pCloud has accepted anything. The populated mount is the first
+  # reliable one, so wait for that - while watching for the login states that
+  # waiting can never fix.
+  echo "[first-login] Waiting for login and mount at ${PCLOUD_MOUNT} (timeout: ${MOUNT_TIMEOUT}s)..."
   _elapsed=0
-  until [ -f "${PCLOUD_DATA_DB}" ]; do
+  until mount_ready "${PCLOUD_MOUNT}"; do
+    _status="$(login_failure_status)"
+    if [ -n "${_status}" ]; then
+      explain_login_failure "${_status}"
+      abort_login
+    fi
     if ! kill -0 "${PCLOUD_PID}" 2>/dev/null; then
+      stop_login_capture
       die "pcloudcc exited during first-time login — check credentials/2FA"
     fi
     _elapsed=$((_elapsed + 2))
     if [ "${_elapsed}" -ge "${MOUNT_TIMEOUT}" ]; then
+      stop_login_capture
       kill -TERM "${PCLOUD_PID}" 2>/dev/null || true
       die "first-time login did not complete within ${MOUNT_TIMEOUT}s"
     fi
     sleep 2
   done
+  stop_login_capture
+  echo "First-time login: mount ready — login successful."
   echo "First-time login: credentials saved to ${PCLOUD_DATA_DB}"
-
-  if ! wait_for_mount "${PCLOUD_MOUNT}" "first-login"; then
-    kill -TERM "${PCLOUD_PID}" 2>/dev/null || true
-    die "first-time login completed but pcloud mount did not become ready"
-  fi
-  echo "First-time login: pCloud mount ready — login fully successful."
 
   echo "Restarting pcloudcc in normal mode after first-time login..."
   stop_pcloudcc
@@ -498,6 +656,8 @@ if [ ! -f "${PCLOUD_DATA_DB}" ]; then
   first_time_login
 else
   start_pcloudcc
+  # Warns only; a slow account must not be mistaken for a broken login.
+  warn_if_login_stuck || true
 fi
 
 unlock_crypto

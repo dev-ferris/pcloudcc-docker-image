@@ -610,11 +610,80 @@ CI fails if they differ.
 
 ## Troubleshooting
 
-**Container logs show `status is OFFLINE`:**
-This usually means the SSL fingerprint check failed or credentials are wrong. If pCloud rotated its certificates, a newer upstream commit is needed: try the `edge` image, or build with `PCLOUDCC_REF` set to the latest upstream commit (see [Updating](#updating)).
+### Reading pcloudcc's login states
 
-**First-time login loop:**
-If `data.db` is not being created after login, make sure the `pconfig` volume is persistent and not being recreated.
+pcloudcc prints a line like `status is BAD_LOGIN_DATA` on every state change,
+and that word is the single most useful thing in the log: each state has one
+cause, so it tells you where *not* to look. The container names and explains
+the dead ends by itself, but the full list is worth knowing:
+
+| `status is ...` | What it means | What to do |
+|---|---|---|
+| `READY`, `DOWNLOADING`, `UPLOADING` | Logged in, filesystem served | Nothing |
+| `CONNECTING`, `SCANNING` | Normal during startup | Wait |
+| `OFFLINE` | No connection to pCloud's API | Check the network; if pCloud rotated its certificates, a newer upstream commit is needed (see [Updating](#updating)) |
+| `LOGIN_REQUIRED` | Credentials are being supplied | Normal once at startup; see the loop below if it repeats |
+| `BAD_LOGIN_DATA` | pCloud answered API error 2000, "Log in failed": e-mail **and** password were refused as a pair | Verify the password at [my.pcloud.com](https://my.pcloud.com) and check `PCLOUD_USER` — a wrong username gives this same error |
+| `BAD_TFA_CODE` | The 2FA code was wrong or expired | Check `PCLOUD_TOTP_SECRET` and the host clock; TOTP codes are derived from the current time |
+| `TFA_REQUIRED` | 2FA is enabled, no code supplied | Set `PCLOUD_TOTP_SECRET` (a fixed `PCLOUD_2FA` code expires after ~30s) |
+| `BAD_LOGIN_TOKEN` | The saved token in `data.db` is no longer accepted | Remove the `pconfig` volume to force a password login |
+| `USER_MISMATCH` | `data.db` belongs to a different account than `PCLOUD_USER` | Fix `PCLOUD_USER`, or remove the `pconfig` volume |
+| `ACCOUT_EXPIRED` | Subscription expired (upstream's spelling, sic) | Renew the account |
+| `ACCOUNT_FULL`, `DISK_FULL` | Out of space in the account or the cache | Free space, or lower `PCLOUD_CACHE_SIZE` |
+
+Note what `BAD_LOGIN_DATA` rules *out*: 2FA, the TOTP secret and the container
+clock, all of which report their own state. It is the username/password pair
+and nothing else.
+
+To see pCloud's own error code rather than pcloudcc's interpretation of it, run
+with `PCLOUD_LOG_LEVEL=NOTICE`; lines like `userinfo returned error 2000 Log in
+failed.` then appear in `debug.log` inside the `pconfig` volume. They are
+suppressed at the default level (`INFO`).
+
+**Log repeats `Please, enter password` and `logging in` forever:**
+
+This is a *consequence* of a rejected login, not a separate problem — look for
+the last `status is ...` line before the loop started. When pCloud refuses the
+credentials, pcloudcc asks for a password on stdin; stdin is `/dev/null` in a
+container, so it reads an empty one and retries, twice per second, until the
+start times out.
+
+The container detects this during the automatic first-time login, reports the
+reason and then idles instead of exiting — exiting would make
+`restart: unless-stopped` restart it in a loop and keep re-sending credentials
+pCloud has already rejected, which eventually trips pCloud's per-IP login rate
+limit (API error 4000) on top of the original problem. Fix the cause and
+restart the container.
+
+With credentials already saved in `data.db` the daemon's output is not
+inspected (that would need a pipe the entrypoint must keep draining for the
+container's whole life), so there you only get a warning that the mount never
+appeared, plus the hint above.
+
+**Checking credentials interactively:**
+
+Leave the password unset (no `PCLOUD_PASSWORD`, no `pcloud_password` secret).
+The entrypoint then waits instead of logging in, so you can try by hand:
+
+```bash
+docker compose exec pcloud pcloudcc -u you@example.com -m /pcloud -p -s
+```
+
+With 2FA, append a fresh code from your authenticator app — codes are valid for
+about 30 seconds, so do not reuse a `PCLOUD_2FA` value:
+
+```bash
+docker compose exec pcloud pcloudcc -u you@example.com -m /pcloud -p -s -t 123456
+```
+
+Once `status is READY` appears, press Ctrl+C, put the password back and restart
+the container.
+
+**`data.db` is not being created:**
+Make sure the `pconfig` volume is persistent and not being recreated on every
+start. Note that the reverse does not hold: `data.db` appearing does **not**
+mean the login succeeded — pcloudcc creates it before pCloud has accepted
+anything, which is why this container waits for a populated mount instead.
 
 **Mount stuck after stop:**
 ```bash
