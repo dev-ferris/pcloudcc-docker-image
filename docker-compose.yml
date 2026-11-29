@@ -26,6 +26,11 @@ services:
   pcloud:
     # Builds the upstream commit pinned in the Dockerfile. To build another
     # one, add `args: { PCLOUDCC_REF: <tag or commit SHA> }`.
+    #
+    # If pCloud rejects credentials that work on the website
+    # (status is BAD_LOGIN_DATA), add `PCLOUDCC_PLAIN_LOGIN: "1"` here to skip
+    # pCloud's retired digest login. See README.md, "pCloud rejects correct
+    # credentials".
     build:
       context: .
     restart: unless-stopped

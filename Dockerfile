@@ -15,6 +15,25 @@ FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af6
 # build something else. Keep it on one line: the workflow rewrites it.
 ARG PCLOUDCC_REF=93a99cd6add26ffc403113d1a8f7fca34274fa02
 
+# Make pcloudcc skip pCloud's digest login and use the plain `login` method.
+#
+# As of November 2026 pCloud no longer evaluates digest authentication: a
+# `userinfo` call carrying a freshly issued `digest` plus a correctly computed
+# `passworddigest` is answered exactly like a call carrying no credentials at
+# all (error 1000, "Log in required"), while `login` with username/password at
+# the same endpoint still verifies them (2000 for bad ones). pcloudcc tries the
+# digest path first (`digest = 1` in pdiff.c) and maps the refusal to
+# PSTATUS_AUTH_BADLOGIN, because the `result == 2000` branch is evaluated
+# before the `result == 2237` branch that would have set `digest = 0` and
+# retried with `login`. Correct credentials are therefore reported as
+# BAD_LOGIN_DATA and the working method is never attempted.
+#
+# Default 0: this image builds upstream's code unchanged. Set to 1 to log in
+# with the plain method until upstream adds that fallback. Note the trade-off:
+# the password itself is then sent (inside TLS, as the web login does) instead
+# of a hash of it. See README.md "pCloud rejects correct credentials".
+ARG PCLOUDCC_PLAIN_LOGIN=0
+
 # Dependencies per upstream doc/BUILD.md. No Boost: upstream uses the vendored
 # CLI11.hpp since lneely#396.
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -36,6 +55,12 @@ RUN git init -q \
         https://github.com/lneely/pcloudcc-lneely.git "${PCLOUDCC_REF}" \
     && git checkout -q FETCH_HEAD \
     && git rev-parse HEAD > /build/pcloudcc.commit \
+    && if [ "${PCLOUDCC_PLAIN_LOGIN}" = "1" ]; then \
+         [ "$(grep -c '^  digest = 1;$' pclsync/pdiff.c)" = "1" ] \
+         && sed -i 's/^  digest = 1;$/  digest = 0;/' pclsync/pdiff.c \
+         && grep -q '^  digest = 0;$' pclsync/pdiff.c \
+         && echo "PCLOUDCC_PLAIN_LOGIN=1: digest login disabled, using plain login"; \
+       fi \
     && make -j"$(nproc)" \
     && strip pcloudcc
 
