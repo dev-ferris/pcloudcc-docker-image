@@ -138,10 +138,16 @@ LABEL org.opencontainers.image.title="pcloudcc" \
 # /pcloud is the default mount point; created here so it exists even with
 # read_only: true and no bind mount. /usr/local/lib/pcloudcc must exist before
 # the COPY --chmod=644 below (see the matching note in Dockerfile).
+#
+# `apk upgrade` pulls in Alpine security fixes for packages of the base image
+# that were published after its digest was pinned (e.g. busybox), like
+# `apt-get upgrade` in the Debian variant. Without it the weekly rebuild cannot
+# fix them and the Trivy gate fails until Dependabot moves the digest.
 # runtime-deps is one `so:` name per line and must be word-split.
 # hadolint ignore=SC2046
 RUN --mount=type=bind,from=builder,source=/build/runtime-deps,target=/tmp/runtime-deps \
-    apk add --no-cache \
+    apk upgrade --no-cache \
+    && apk add --no-cache \
         fuse3 \
         oath-toolkit-oathtool \
         ca-certificates-bundle \

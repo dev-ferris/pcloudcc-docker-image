@@ -33,10 +33,17 @@ on:
         type: boolean
 
 concurrency:
-  # Serialize builds per ref so scheduled/upstream-triggered runs don't race with
-  # push-triggered ones. We don't cancel in-progress builds: multi-arch builds are
-  # expensive and we'd rather wait than throw work away.
-  group: docker-build-${{ github.ref }}
+  # Serialize builds per ref so scheduled runs don't race with push-triggered
+  # ones. We don't cancel in-progress builds: multi-arch builds are expensive
+  # and we'd rather wait than throw work away.
+  #
+  # cancel-in-progress only protects the running build, though: a *pending*
+  # run is still replaced by the next one in the same group. check-upstream.yml
+  # dispatches up to two edge builds on main at once (new commit, new tag) and
+  # marks their refs as handled, so a push to main in between would drop one
+  # for good. Edge and digest-login builds therefore get a group per input;
+  # they publish disjoint tags and never write the shared cache.
+  group: docker-build-${{ github.ref }}-${{ inputs.pcloudcc_ref || 'pinned' }}-${{ inputs.digest_login && 'digest' || 'plain' }}
   cancel-in-progress: false
 
 env:
@@ -225,12 +232,17 @@ jobs:
           # Channels use disjoint tag namespaces, so a dev or edge build can
           # never overwrite a tag a release build publishes. `nightly` is the
           # old name of `weekly`, kept for existing users.
+          #
+          # semver is release-only: an edge build dispatched from a v* tag ref
+          # would otherwise publish unreviewed upstream code as `1.2.3`/`1.2`,
+          # and the default flavor `latest=auto` adds `latest` to every
+          # semver tag it generates.
           tags: |
             type=ref,event=branch,enable=${{ steps.channel.outputs.name == 'release' }}
             type=ref,event=branch,prefix=dev-,enable=${{ steps.channel.outputs.name == 'dev' }}
             type=ref,event=pr
-            type=semver,pattern={{version}},enable=${{ steps.channel.outputs.name != 'digestlogin' }}
-            type=semver,pattern={{major}}.{{minor}},enable=${{ steps.channel.outputs.name != 'digestlogin' }}
+            type=semver,pattern={{version}},enable=${{ steps.channel.outputs.name == 'release' }}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ steps.channel.outputs.name == 'release' }}
             type=raw,value=latest,enable=${{ steps.channel.outputs.latest == 'true' }}
             type=schedule,pattern=weekly
             type=schedule,pattern=nightly
@@ -427,7 +439,10 @@ jobs:
         with:
           sarif_file: trivy-results.sarif
           # Debian keeps the original category so its alert history carries on.
-          category: ${{ matrix.variant == 'debian' && 'trivy' || format('trivy-{0}', matrix.variant) }}
+          # Edge and digest-login builds run on main too; without a category
+          # of their own their results would replace those of the released
+          # image until the next release build.
+          category: ${{ matrix.variant == 'debian' && 'trivy' || format('trivy-{0}', matrix.variant) }}${{ steps.channel.outputs.release != 'true' && steps.channel.outputs.name != 'dev' && format('-{0}', steps.channel.outputs.name) || '' }}
 
       - name: Update Docker Hub description
         # The description sync hits Docker Hub's /v2/repositories/<ns>/<repo>/
