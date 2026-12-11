@@ -9,7 +9,7 @@
 # =============================================================================
 
 # ===== Stage 1: Build =====
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS builder
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS builder
 
 # Must match the pin in Dockerfile; check-upstream.yml moves both together.
 # Keep it on one line: the workflow rewrites it.
@@ -111,7 +111,7 @@ RUN git init -q \
     && cat /build/runtime-deps
 
 # ===== Stage 2: Runtime =====
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 
 # licenses/source describe this image (the packaging layer, MIT). The bundled
 # pcloudcc binary itself is BSD-3-Clause; its origin is recorded separately.
